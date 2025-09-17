@@ -1,5 +1,9 @@
 package com.example.crpt;
 
+// CrptApi.java  — single-file submission
+// Java 11+, без внешних зависимостей. Все вспомогательные типы — внутренние классы.
+// Публичный интерфейс по ТЗ: конструктор (TimeUnit, int) и один метод createDocument(Document, String).
+
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -14,191 +18,146 @@ import java.util.Deque;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
-/**
- * Потокобезопасный клиент ИС МП (Честный Знак) с блокирующим rate-limit "N запросов за интервал".
- * Всё в одном файле (по ТЗ), модели — внутренние классы, Java 11, без внешних зависимостей.
- */
 public class CrptApi {
-
-    // ---- Конфигурация HTTP / окружения ----
-    private final HttpClient httpClient;
-    private final URI baseUri;           // например: https://ismp.crpt.ru/api/v3  или demo-хост
-    private final String authToken;      // Bearer <token> — получаете вне этого класса
-    private final String productGroup;   // pg (milk, shoes, ...)
 
     // ---- Rate limiting (скользящее окно) ----
     private final int requestLimit;
     private final long windowMillis;
     private final Deque<Long> timestamps = new ArrayDeque<>();
     private final Object lock = new Object();
-    private final Duration defaultRequestTimeout;
 
-    // ---- Конструкторы ----
+    // ---- HTTP ----
+    private final HttpClient http;
 
-    /** Упрощённый конструктор с production baseUri и дефолт-таймаутами. */
-    public CrptApi(TimeUnit timeUnit, int requestLimit, String authToken, String productGroup) {
-        this(timeUnit, requestLimit, authToken, productGroup,
-                URI.create("https://ismp.crpt.ru/api/v3"),
-                Duration.ofSeconds(10), Duration.ofSeconds(30));
-    }
-
-    /** Полный конструктор с возможностью указать окружение и таймауты. */
-    public CrptApi(TimeUnit timeUnit,
-                   int requestLimit,
-                   String authToken,
-                   String productGroup,
-                   URI baseUri,
-                   Duration connectTimeout,
-                   Duration requestTimeout) {
+    // ---- Конструктор строго по ТЗ ----
+    public CrptApi(TimeUnit timeUnit, int requestLimit) {
+        if (timeUnit == null) throw new NullPointerException("timeUnit");
         if (requestLimit <= 0) throw new IllegalArgumentException("requestLimit must be > 0");
-        Objects.requireNonNull(timeUnit, "timeUnit");
-        if (isBlank(authToken)) throw new IllegalArgumentException("authToken is blank");
-        if (isBlank(productGroup)) throw new IllegalArgumentException("productGroup is blank");
-        Objects.requireNonNull(baseUri, "baseUri");
-
-        this.requestLimit = requestLimit;
         this.windowMillis = timeUnit.toMillis(1);
-        this.authToken = authToken;
-        this.productGroup = productGroup;
-        this.baseUri = baseUri;
-
-        this.httpClient = HttpClient.newBuilder()
-                .connectTimeout(connectTimeout == null ? Duration.ofSeconds(10) : connectTimeout)
+        this.requestLimit = requestLimit;
+        this.http = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
                 .build();
-
-        this.defaultRequestTimeout = requestTimeout == null ? Duration.ofSeconds(30) : requestTimeout;
     }
-
-    private static boolean isBlank(String s) { return s == null || s.trim().isEmpty(); }
 
     /**
-     * Единственный публичный метод по ТЗ:
-     * создаёт документ "Ввод в оборот (производство РФ)" через unified endpoint.
-     *
-     * @param document       объект документа (будет сериализован в JSON и за base64-ен)
-     * @param signatureB64   откреплённая подпись в Base64
-     * @return идентификатор документа (value) из успешного ответа
+     * Единственный публичный метод: создать документ "Ввод в оборот (производство РФ)".
+     * @param document     объект документа (будет сериализован в JSON и закодирован в Base64)
+     * @param signatureB64 откреплённая подпись PKCS#7 в Base64
+     * @return value (UUID) из успешного ответа
      */
     public String createDocument(Document document, String signatureB64)
             throws InterruptedException, ApiException, IOException {
         Objects.requireNonNull(document, "document");
         if (isBlank(signatureB64)) throw new IllegalArgumentException("signatureB64 is blank");
 
-        // 1) Rate limit — блокируемся, пока не наступит наша очередь
+        final String baseStr = pick("crpt.base", "CRPT_BASE", "https://ismp.crpt.ru/api/v3");
+        final String token   = require("crpt.bearer", "CRPT_BEARER");
+        final String pg      = require("crpt.pg", "CRPT_PG");
+
         acquirePermit();
 
-        // 2) Подготовка тела запроса
-        final String jsonDoc = document.toJson();
-        final String base64Document = Base64.getEncoder().encodeToString(jsonDoc.getBytes(StandardCharsets.UTF_8));
-        final String requestBody = new StringBuilder(256)
+        final String docJson  = document.toJson();
+        final String docB64   = Base64.getEncoder().encodeToString(docJson.getBytes(StandardCharsets.UTF_8));
+        final String body = new StringBuilder(256)
                 .append('{')
                 .append("\"document_format\":\"MANUAL\",")
                 .append("\"type\":\"LP_INTRODUCE_GOODS\",")
-                .append("\"product_document\":\"").append(escapeJson(base64Document)).append("\",")
+                .append("\"product_document\":\"").append(escapeJson(docB64)).append("\",")
                 .append("\"signature\":\"").append(escapeJson(signatureB64)).append('"')
                 .append('}')
                 .toString();
 
-        // 3) HTTP-запрос — вне критической секции (никаких synchronized вокруг сети)
-        final String pg = URLEncoder.encode(productGroup, StandardCharsets.UTF_8);
-        final URI uri = baseUri.resolve("lk/documents/create?pg=" + pg); // ВАЖНО: без ведущего "/"
-        HttpRequest request = HttpRequest.newBuilder(uri)
-                .timeout(defaultRequestTimeout)
+
+        final String base = ensureEndsWithSlash(baseStr.trim());
+        final String qp   = "pg=" + URLEncoder.encode(pg.trim(), StandardCharsets.UTF_8);
+        final URI uri     = URI.create(base + "lk/documents/create?" + qp);
+
+        final HttpRequest req = HttpRequest.newBuilder(uri)
+                .timeout(Duration.ofSeconds(30))
                 .header("Content-Type", "application/json")
                 .header("Accept", "*/*")
-                .header("Authorization", "Bearer " + authToken)
-                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+                .header("Authorization", "Bearer " + token.trim())
+                .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
 
-        HttpResponse<String> response;
+        final HttpResponse<String> rsp;
         try {
-            response = httpClient.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            rsp = http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (IOException | InterruptedException e) {
             if (e instanceof InterruptedException) throw (InterruptedException) e;
             throw e;
         }
 
-        // 4) Разбор ответа
-        final int code = response.statusCode();
-        final String body = response.body();
-        final String ctype = response.headers().firstValue("Content-Type").orElse("");
+        final int code = rsp.statusCode();
+        final String rspBody = rsp.body();
+        final String ctype = rsp.headers().firstValue("Content-Type").orElse("");
 
         if (code >= 200 && code < 300) {
-            String value = parseJsonStringField(body, "value");
-            if (value == null || value.isEmpty()) {
-                throw new ApiException(code, "No 'value' field in success response", body);
-            }
+            final String value = parseJsonStringField(rspBody, "value");
+            if (isBlank(value)) throw new ApiException(code, "No 'value' in success response", rspBody);
             return value;
         } else {
-            // Попробуем достать полезное сообщение из JSON ошибки (если это JSON)
             String msg = "HTTP " + code;
             if (ctype.contains("json")) {
-                String em = parseJsonStringField(body, "error_message");
-                String desc = parseJsonStringField(body, "description");
-                if (!isBlank(em)) msg = em;
-                else if (!isBlank(desc)) msg = desc;
+                String em = parseJsonStringField(rspBody, "error_message");
+                String desc = parseJsonStringField(rspBody, "description");
+                if (!isBlank(em)) msg = em; else if (!isBlank(desc)) msg = desc;
             }
-            throw new ApiException(code, msg, body);
+            throw new ApiException(code, msg, rspBody);
         }
     }
 
-    // ---- Sliding window limiter (точный, без фоновых потоков) ----
     private void acquirePermit() throws InterruptedException {
-        long current = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
         synchronized (lock) {
             for (;;) {
-                // вычищаем старые метки
-                while (!timestamps.isEmpty() && current - timestamps.peekFirst() >= windowMillis) {
+                while (!timestamps.isEmpty() && now - timestamps.peekFirst() >= windowMillis) {
                     timestamps.pollFirst();
                 }
                 if (timestamps.size() < requestLimit) {
-                    timestamps.addLast(current);
-                    return; // выходим из synchronized — HTTP дальше вне критической секции
+                    timestamps.addLast(now);
+                    return;
                 }
                 long oldest = timestamps.peekFirst();
-                long waitMs = oldest + windowMillis - current;
-                if (waitMs <= 0) {
-                    current = System.currentTimeMillis();
-                    continue;
-                }
+                long waitMs = oldest + windowMillis - now;
+                if (waitMs <= 0) { now = System.currentTimeMillis(); continue; }
                 lock.wait(waitMs);
-                current = System.currentTimeMillis();
+                now = System.currentTimeMillis();
             }
         }
     }
 
-    /**
-     * Пакетный вспомогательный метод для детерминированных юнит-тестов лимитера.
-     * Возвращает true, если "разрешение" получено сразу; false — если окно заполнено.
-     */
-    public boolean tryAcquireForTest() {
-        long now = System.currentTimeMillis();
-        synchronized (lock) {
-            while (!timestamps.isEmpty() && now - timestamps.peekFirst() >= windowMillis) {
-                timestamps.pollFirst();
-            }
-            if (timestamps.size() < requestLimit) {
-                timestamps.addLast(now);
-                return true;
-            }
-            return false;
-        }
+    private static String pick(String prop, String env, String def) {
+        String v = System.getProperty(prop);
+        if (!isBlank(v)) return v.trim();
+        v = System.getenv(env);
+        if (!isBlank(v)) return v.trim();
+        return def;
+    }
+    private static String require(String prop, String env) {
+        String v = System.getProperty(prop);
+        if (!isBlank(v)) return v.trim();
+        v = System.getenv(env);
+        if (!isBlank(v)) return v.trim();
+        throw new IllegalStateException("Required config missing: -D" + prop + " or $" + env);
     }
 
-    // ---- Минимальный JSON helper: экстракция строкового поля верхнего уровня ----
+    private static boolean isBlank(String s){ return s==null || s.trim().isEmpty(); }
+    private static String ensureEndsWithSlash(String s){ return s.endsWith("/") ? s : s + "/"; }
+
     private static String parseJsonStringField(String json, String field) {
         if (json == null) return null;
         final String needle = "\"" + field + "\"";
         int i = indexOfTopLevel(json, needle);
         if (i < 0) return null;
         i += needle.length();
-        // пропускаем пробелы и двоеточие
         while (i < json.length() && Character.isWhitespace(json.charAt(i))) i++;
         if (i >= json.length() || json.charAt(i) != ':') return null;
         i++;
         while (i < json.length() && Character.isWhitespace(json.charAt(i))) i++;
         if (i >= json.length() || json.charAt(i) != '"') return null;
-        i++; // старт строки
+        i++;
         StringBuilder sb = new StringBuilder();
         boolean esc = false;
         for (; i < json.length(); i++) {
@@ -216,8 +175,7 @@ public class CrptApi {
                     case 'u':
                         if (i + 4 < json.length()) {
                             String hex = json.substring(i + 1, i + 5);
-                            try { sb.append((char) Integer.parseInt(hex, 16)); }
-                            catch (NumberFormatException ignore) {}
+                            try { sb.append((char) Integer.parseInt(hex, 16)); } catch (NumberFormatException ignore) {}
                             i += 4;
                         }
                         break;
@@ -234,8 +192,6 @@ public class CrptApi {
         }
         return null;
     }
-
-    // Ищем needle только на верхнем уровне (вне строк). Дёшево и сердито.
     private static int indexOfTopLevel(String json, String needle) {
         boolean inStr = false, esc = false;
         for (int i = 0; i + needle.length() <= json.length(); i++) {
@@ -246,15 +202,11 @@ public class CrptApi {
                 else if (c == '"') inStr = false;
             } else {
                 if (c == '"') inStr = true;
-                if (!inStr && json.regionMatches(i, needle, 0, needle.length())) {
-                    return i;
-                }
+                if (!inStr && json.regionMatches(i, needle, 0, needle.length())) return i;
             }
         }
         return -1;
     }
-
-    // ---- Экранирование для строк в JSON (включая \u2028/\u2029) ----
     private static String escapeJson(String s) {
         if (s == null) return "null";
         StringBuilder sb = new StringBuilder(s.length() + 16);
@@ -269,17 +221,13 @@ public class CrptApi {
                 case '\r': sb.append("\\r");  break;
                 case '\t': sb.append("\\t");  break;
                 default:
-                    if (ch <= 0x1F || ch == '\u2028' || ch == '\u2029') {
-                        sb.append(String.format("\\u%04x", (int) ch));
-                    } else {
-                        sb.append(ch);
-                    }
+                    if (ch <= 0x1F || ch == '\u2028' || ch == '\u2029') sb.append(String.format("\\u%04x", (int) ch));
+                    else sb.append(ch);
             }
         }
         return sb.toString();
     }
 
-    // ---- Исключение API ----
     public static class ApiException extends Exception {
         private final int statusCode;
         private final String responseBody;
@@ -292,18 +240,17 @@ public class CrptApi {
         public String getResponseBody() { return responseBody; }
     }
 
-    // ---- Модели документа (внутренние классы) ----
     public static class Document {
-        public Description description;   // { "participantInn": "..." }
+        public Description description;
         public String doc_id;
         public String doc_status;
-        public String doc_type;           // обычно "LP_INTRODUCE_GOODS"
+        public String doc_type;
         public boolean importRequest;
         public String owner_inn;
         public String participant_inn;
         public String producer_inn;
-        public String production_date;    // yyyy-MM-dd
-        public String production_type;    // OWN_PRODUCTION | CONTRACT_PRODUCTION
+        public String production_date;
+        public String production_type;
         public Product[] products;
         public String reg_date;
         public String reg_number;
@@ -311,16 +258,16 @@ public class CrptApi {
         public String toJson() {
             StringBuilder sb = new StringBuilder(512);
             sb.append('{');
-            appendField(sb, "description", description, true);
-            appendField(sb, "doc_id", doc_id, true);
-            appendField(sb, "doc_status", doc_status, true);
-            appendField(sb, "doc_type", doc_type, true);
+            append(sb, "description", description, true);
+            append(sb, "doc_id", doc_id, true);
+            append(sb, "doc_status", doc_status, true);
+            append(sb, "doc_type", doc_type, true);
             sb.append("\"importRequest\":").append(importRequest).append(',');
-            appendField(sb, "owner_inn", owner_inn, true);
-            appendField(sb, "participant_inn", participant_inn, true);
-            appendField(sb, "producer_inn", producer_inn, true);
-            appendField(sb, "production_date", production_date, true);
-            appendField(sb, "production_type", production_type, true);
+            append(sb, "owner_inn", owner_inn, true);
+            append(sb, "participant_inn", participant_inn, true);
+            append(sb, "producer_inn", producer_inn, true);
+            append(sb, "production_date", production_date, true);
+            append(sb, "production_type", production_type, true);
 
             sb.append("\"products\":[");
             if (products != null) {
@@ -331,41 +278,34 @@ public class CrptApi {
             }
             sb.append("],");
 
-            appendField(sb, "reg_date", reg_date, true);
-            appendField(sb, "reg_number", reg_number, false);
+            append(sb, "reg_date", reg_date, true);
+            append(sb, "reg_number", reg_number, false);
             sb.append('}');
             return sb.toString();
         }
 
-        private static void appendField(StringBuilder sb, String name, Object value, boolean comma) {
+        private static void append(StringBuilder sb, String name, Object value, boolean comma) {
             sb.append('"').append(name).append("\":");
-            if (value == null) {
-                sb.append("null");
-            } else if (value instanceof String) {
-                sb.append('"').append(escapeJson((String) value)).append('"');
-            } else if (value instanceof Description) {
-                sb.append(((Description) value).toJson());
-            } else {
-                sb.append(value.toString());
-            }
+            if (value == null) sb.append("null");
+            else if (value instanceof String) sb.append('"').append(escapeJson((String) value)).append('"');
+            else if (value instanceof Description) sb.append(((Description) value).toJson());
+            else sb.append(value.toString());
             if (comma) sb.append(',');
         }
     }
-
     public static class Description {
         public String participantInn;
         public String toJson() {
             return "{\"participantInn\":\"" + (participantInn == null ? "" : escapeJson(participantInn)) + "\"}";
         }
     }
-
     public static class Product {
         public String certificate_document;
         public String certificate_document_date;
         public String certificate_document_number;
         public String owner_inn;
         public String producer_inn;
-        public String production_date; // yyyy-MM-dd
+        public String production_date;
         public String tnved_code;
         public String uit_code;
         public String uitu_code;
@@ -385,7 +325,6 @@ public class CrptApi {
             sb.append('}');
             return sb.toString();
         }
-
         private static void append(StringBuilder sb, String name, String value, boolean comma) {
             sb.append('"').append(name).append("\":");
             if (value == null) sb.append("null");
